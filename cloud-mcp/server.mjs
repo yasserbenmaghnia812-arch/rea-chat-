@@ -1,9 +1,22 @@
 import http from "node:http";
 import net from "node:net";
 import { spawn } from "node:child_process";
+import { timingSafeEqual } from "node:crypto";
 
 const PORT = Number(process.env.PORT || 10000);
 const REA_PORT = Number(process.env.REA_PORT || 8766);
+const MCP_BEARER_TOKEN = process.env.MCP_BEARER_TOKEN || "";
+if (MCP_BEARER_TOKEN.length < 32) {
+  throw new Error("MCP_BEARER_TOKEN must be configured with at least 32 characters; refusing to start an unprotected gateway.");
+}
+
+function hasValidBearer(req) {
+  const header = req.headers.authorization || "";
+  if (!header.startsWith("Bearer ")) return false;
+  const supplied = Buffer.from(header.slice(7));
+  const expected = Buffer.from(MCP_BEARER_TOKEN);
+  return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+}
 
 const rea = spawn("rea", ["mcp", "--http", "--host", "127.0.0.1", "--port", String(REA_PORT)], {
   env: { ...process.env, MCP_HOST: "127.0.0.1", MCP_PORT: String(REA_PORT) },
@@ -59,6 +72,10 @@ const server = http.createServer((req, res) => {
     res.writeHead(404, { "content-type": "application/json" });
     return res.end('{"error":"Not found"}');
   }
+  if (!hasValidBearer(req)) {
+    res.writeHead(401, { "content-type": "application/json", "cache-control": "no-store", "www-authenticate": 'Bearer realm="REA MCP"' });
+    return res.end('{"error":"A valid Bearer token is required"}');
+  }
   if (reaExited) {
     res.writeHead(503, { "content-type": "application/json", "retry-after": "5" });
     return res.end('{"error":"REA unavailable"}');
@@ -67,6 +84,7 @@ const server = http.createServer((req, res) => {
   const headers = { ...req.headers };
   delete headers.origin;
   delete headers.connection;
+  delete headers.authorization;
   headers.host = "127.0.0.1:" + REA_PORT;
 
   const upstream = http.request({ host: "127.0.0.1", port: REA_PORT, path: req.url, method: req.method, headers }, u => {
@@ -85,5 +103,5 @@ const server = http.createServer((req, res) => {
   req.pipe(upstream);
 });
 
-server.listen(PORT, "0.0.0.0", () => console.log("Public REA MCP gateway listening; /mcp (no authentication)"));
+server.listen(PORT, "0.0.0.0", () => console.log("Protected REA MCP gateway listening; /mcp requires Bearer authentication"));
 server.on("error", e => { console.error(e); process.exit(1); });
